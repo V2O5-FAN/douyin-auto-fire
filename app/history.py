@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hmac
 import json
 import os
 from contextlib import contextmanager
@@ -25,10 +26,15 @@ class History:
             raise ValueError(f"未知时区: {timezone}，请安装 tzdata 或修正配置") from exc
 
     def key(self, task_id: str, run_date: str, target: str, message_id: str) -> str:
-        return f"{task_id}:{run_date}:{target}:{message_id}"
+        key = f"{task_id}:{run_date}:{target}:{message_id}"
+        secret = os.getenv("DOUYIN_HISTORY_KEY")
+        if secret:
+            return hmac.new(secret.encode("utf-8"), key.encode("utf-8"), "sha256").hexdigest()
+        return key
 
     def contains(self, key: str) -> bool:
-        return key in self.entries
+        entry = self.entries.get(key)
+        return entry is not None and entry.get("status") != "failed"
 
     def reserve(self, key: str) -> None:
         self.entries[key] = {"status": "unknown", "started_at": datetime.now().astimezone().isoformat()}
@@ -36,6 +42,10 @@ class History:
 
     def mark_success(self, key: str) -> None:
         self.entries[key] = {"status": "success", "finished_at": datetime.now().astimezone().isoformat()}
+        self._save()
+
+    def mark_failed(self, key: str) -> None:
+        self.entries[key] = {"status": "failed", "finished_at": datetime.now().astimezone().isoformat()}
         self._save()
 
     def _save(self) -> None:

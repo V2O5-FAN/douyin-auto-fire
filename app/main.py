@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import logging
+import os
 import random
 import re
 import hashlib
@@ -22,7 +23,7 @@ from app.models import Settings, TargetResult
 from app.notifier import send_dingtalk_notification, send_webhook_notification
 from app.privacy import RedactingFormatter, build_target_aliases, redact_text, target_alias
 from app.progress import create_single_run_progress
-from app.sender import send_message
+from app.sender import ConfirmedSendFailure, send_message
 
 
 LOGGER = logging.getLogger("douyin_sender")
@@ -47,7 +48,9 @@ async def run(dry_run: bool = False, env_file: str | None = None) -> int:
     multi_stage, target_progress = create_single_run_progress(len(task.targets))
 
     history = History(settings.artifacts_dir / "history.json")
-    run_date = history.run_date(task.timezone)
+    shared_history = bool(os.getenv("DOUYIN_HISTORY_KEY"))
+    prevent_duplicates = task.prevent_duplicates or shared_history
+    run_date = history.run_date("Asia/Shanghai" if shared_history else task.timezone)
     results: list[TargetResult] = []
     screenshots: list[Path] = []
     fatal_error: Exception | None = None
@@ -104,7 +107,7 @@ async def run(dry_run: bool = False, env_file: str | None = None) -> int:
                                 message_id = _message_id(message_index, message)
                                 key = history.key(task.task_id, run_date, target.name, message_id)
 
-                                if task.prevent_duplicates and history.contains(key):
+                                if prevent_duplicates and history.contains(key):
                                     LOGGER.info(
                                         "跳过当天已处理或结果不确定的消息: %s #%d",
                                         alias,
@@ -113,17 +116,21 @@ async def run(dry_run: bool = False, env_file: str | None = None) -> int:
                                     metrics.record_skipped_message()
                                     continue
 
-                                if task.prevent_duplicates:
-                                    history.reserve(key)
-
                                 # 发送单条消息并计时
                                 msg_start = time.time()
                                 await verify_login(page, timeout_ms=3_000)
-                                await send_message(page, chat, message, task.stickers)
+                                if prevent_duplicates:
+                                    history.reserve(key)
+                                try:
+                                    await send_message(page, chat, message, task.stickers)
+                                except ConfirmedSendFailure:
+                                    if shared_history:
+                                        history.mark_failed(key)
+                                    raise
                                 msg_duration = time.time() - msg_start
                                 metrics.record_message_time(msg_duration)
 
-                                if task.prevent_duplicates:
+                                if prevent_duplicates:
                                     history.mark_success(key)
                                 sent += 1
 
