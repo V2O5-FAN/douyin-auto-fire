@@ -7,10 +7,9 @@ on:
         description: Only verify login and friends without sending
         type: boolean
         default: false
-  # 使用 GitHub Actions 的日程时把下面三行注释删掉；用外部 cron 不用管
-   schedule:
-     - cron: "30 0 * * *"
-       timezone: "Asia/Shanghai"
+  schedule:
+    - cron: "30 0 * * *" # 北京时间 08:30
+    - cron: "0 10 * * *" # 北京时间 18:00
 
 concurrency:
   group: douyin-daily-sender
@@ -33,6 +32,38 @@ jobs:
       HEADLESS: "true"
     steps:
       - uses: actions/checkout@v4
+      - name: Determine history date
+        id: history_date
+        if: ${{ !inputs.dry_run }}
+        run: echo "day=$(TZ=Asia/Shanghai date +%F)" >> "$GITHUB_OUTPUT"
+      - name: Restore send history
+        id: restore_history
+        if: ${{ !inputs.dry_run }}
+        uses: actions/cache/restore@v4
+        with:
+          path: artifacts/history.json
+          key: douyin-history-v1-${{ steps.history_date.outputs.day }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: douyin-history-v1-${{ steps.history_date.outputs.day }}-
+      - name: Check send history
+        id: check_history
+        if: ${{ !inputs.dry_run }}
+        env:
+          DOUYIN_HISTORY_KEY: ${{ secrets.DOUYIN_HISTORY_KEY }}
+          CRON_SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          if [[ -z "$DOUYIN_HISTORY_KEY" ]]; then
+            echo "::error::缺少 DOUYIN_HISTORY_KEY 仓库 Secret"
+            exit 1
+          fi
+          if [[ -f artifacts/history.json ]]; then
+            exit 0
+          fi
+          if [[ "$CRON_SCHEDULE" == "0 10 * * *" ]]; then
+            echo "::error::没有恢复到当天的发送记录，停止补发以防止重复发送"
+            exit 1
+          fi
+          mkdir -p artifacts
+          printf '{}\n' > artifacts/history.json
       - uses: actions/setup-python@v5
         with:
           python-version: "3.11"
@@ -111,12 +142,20 @@ jobs:
           PY
       - name: Run
         shell: bash
+        env:
+          DOUYIN_HISTORY_KEY: ${{ secrets.DOUYIN_HISTORY_KEY }}
         run: |
           if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.dry_run }}" == "true" ]]; then
             python run.py --dry-run
           else
             python run.py
           fi
+      - name: Save send history
+        if: ${{ !cancelled() && steps.check_history.outcome == 'success' && steps.restore_history.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: artifacts/history.json
+          key: ${{ steps.restore_history.outputs.cache-primary-key }}
       - name: Upload diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
